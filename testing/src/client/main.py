@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 ESP32-C5 ITS-G5 / 802.11p Python client.
 
@@ -20,9 +19,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import time
 import sys
 import threading
+import time
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -37,8 +36,8 @@ except ImportError:
 
 import serial
 
-from .protocol import SerialProtocol
 from . import interface_pb2 as pb
+from .protocol import SerialProtocol
 
 
 # ---------------------------------------------------------------------------
@@ -291,9 +290,6 @@ def main() -> None:
             while True:
                 time.sleep(1)
 
-    except serial.SerialException as e:
-        print(f"Serial error: {e}", file=sys.stderr)
-        sys.exit(1)
     except serial.SerialException as e:
         print(f"Serial error: {e}", file=sys.stderr)
         sys.exit(1)

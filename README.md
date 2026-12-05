@@ -10,7 +10,8 @@
 
 A low-cost **IEEE 802.11p (ITS-G5) transceiver** built on the **ESP32-C5** (Seeed Studio XIAO ESP32C5).
 
-[![CI](https://github.com/Boslx/esp32-c5-its-tx/actions/workflows/ci.yml/badge.svg)](https://github.com/Boslx/esp32-c5-its-tx/actions/workflows/ci.yml)
+[![CI](https://github.com/Boslx/esp32-its-tap/actions/workflows/ci.yml/badge.svg)](https://github.com/Boslx/esp32-its-tap/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Boslx/esp32-its-tap)](https://github.com/Boslx/esp32-its-tap/releases/latest)
 
 It transmits and receives raw 802.11p frames on **channel 180 (5.9 GHz)** using undocumented Espressif PHY
 functions and a reverse-engineered internal Wi-Fi TX/RX path.
@@ -50,13 +51,13 @@ flowchart TB
 
 ## Quick Start
 
-You can either **build from source** (requires PlatformIO / Rust toolchain) or **download pre-built binaries** from the [GitHub Actions CI](https://github.com/Boslx/esp32-c5-its-tx/actions/workflows/ci.yml) — every push to `main` produces firmware and bridge artifacts.
+You can either **build from source** (requires PlatformIO / Rust toolchain) or **download pre-built binaries** from the [latest release](https://github.com/Boslx/esp32-its-tap/releases/latest) — every tagged release publishes the firmware image and the Linux x86-64 bridge binary as release assets.
 
 ### Option A - Download pre-built binaries
 
-1. Go to the [Actions tab](https://github.com/Boslx/esp32-c5-its-tx/actions/workflows/ci.yml), click the latest green run, and scroll to **Artifacts**.
-2. Download **`firmware`** (contains `firmware.factory.bin`).
-3. Download **`its-g5-tap-bridge`** (the Linux x86-64 binary).
+1. Open the [latest release](https://github.com/Boslx/esp32-its-tap/releases/latest).
+2. Download **`firmware.factory.bin`** (bootloader, partitions and app in a single image).
+3. Download **`its-g5-tap-x86_64-linux`** (the Linux x86-64 bridge binary).
 
 #### Flash the firmware with esptool
 

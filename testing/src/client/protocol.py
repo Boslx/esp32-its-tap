@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import struct
 import threading
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import serial
 
@@ -32,16 +32,16 @@ class SerialProtocol:
         port: str,
         baud: int = 115200,
         timeout: float = 0.1,
-        on_heartbeat: Optional[Callable[[pb.Heartbeat], None]] = None,
-        on_received_frame: Optional[Callable[[pb.ReceivedFrame], None]] = None,
-        on_log: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Callable[[pb.Heartbeat], None] | None = None,
+        on_received_frame: Callable[[pb.ReceivedFrame], None] | None = None,
+        on_log: Callable[[str], None] | None = None,
     ):
         self.port = port
         self.baud = baud
         self._ser = serial.Serial(port, baud, timeout=timeout)
         self._lock = threading.Lock()
         self._running = False
-        self._reader_thread: Optional[threading.Thread] = None
+        self._reader_thread: threading.Thread | None = None
         self._buf = bytearray()
 
         self.on_heartbeat = on_heartbeat

@@ -1,0 +1,145 @@
+name: Release
+
+# Publishes permanent, versioned release assets (unlike Actions artifacts,
+# which expire after 90 days).
+#
+#   git tag v1.0.0 && git push origin v1.0.0
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  DIST: ${{ github.workspace }}/dist
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Firmware — PlatformIO (ESP32-C5)
+  # -------------------------------------------------------------------------
+  firmware:
+    name: Firmware (ESP32-C5)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio
+          key: ${{ runner.os }}-pio-release-${{ hashFiles('firmware/platformio.ini', 'firmware/sdkconfig.seeed_xiao_esp32c5') }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO Core
+        run: pip install --upgrade platformio
+
+      - name: Build firmware
+        run: pio run
+
+      - name: Stage release asset
+        run: |
+          mkdir -p "$DIST"
+          cp .pio/build/main/firmware.factory.bin "$DIST/firmware.factory.bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-firmware
+          path: ${{ env.DIST }}/firmware.factory.bin
+          if-no-files-found: error
+          retention-days: 1
+
+  # -------------------------------------------------------------------------
+  # Tap bridge — Cargo (Linux x86-64)
+  # Built on ubuntu-22.04 (glibc 2.35) so the binary runs on older distros too.
+  # -------------------------------------------------------------------------
+  bridge:
+    name: Tap bridge (linux-x86_64)
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: its-g5-tap-bridge
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libudev-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: its-g5-tap-bridge
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage release asset
+        run: |
+          mkdir -p "$DIST"
+          cp target/release/its-g5-tap "$DIST/its-g5-tap-x86_64-linux"
+          strip "$DIST/its-g5-tap-x86_64-linux"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-bridge
+          path: ${{ env.DIST }}/its-g5-tap-x86_64-linux
+          if-no-files-found: error
+          retention-days: 1
+
+  # -------------------------------------------------------------------------
+  # Publish a GitHub release with the binaries attached
+  # -------------------------------------------------------------------------
+  publish:
+    name: Publish GitHub release
+    needs: [firmware, bridge]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: cd dist && sha256sum firmware.factory.bin its-g5-tap-x86_64-linux > SHA256SUMS.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists, updating assets"
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "$TAG" \
+              --generate-notes
+          fi
