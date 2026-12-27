@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_timer.h"
@@ -21,6 +22,7 @@
 static const char *TAG = "C-ITS";
 
 static uint8_t s_own_mac[6] = {0};
+static SemaphoreHandle_t s_radio_mutex = NULL;
 
 #define RX_QUEUE_LENGTH         10
 /* small -- stack-allocated in ISR callback */
@@ -84,6 +86,12 @@ esp_err_t wifi_controller_init(void)
     ESP_RETURN_ON_ERROR(esp_wifi_get_mac(WIFI_IF_STA, s_own_mac), TAG, "get_mac failed");
     board_status_init(s_own_mac);
 
+    s_radio_mutex = xSemaphoreCreateMutex();
+    if (s_radio_mutex == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
     return ESP_OK;
 }
 
@@ -103,9 +111,41 @@ esp_err_t wifi_controller_phy_80211p_init(void)
         ESP_LOGW(TAG, "set_channel(140) returned %d", ch_ret);
     }
 
-    ESP_LOGI(TAG, "Forcing radio to 5900 MHz (ITS-G5 Ch180)...");
-    phy_change_channel(PHY_CHANNEL_5900, PHY_CH_UNKNOWN_1, PHY_CH_UNKNOWN_2, PHY_CH_HT_MODE_20);
-    ESP_LOGI(TAG, "802.11p ready on 5900 MHz");
+    ESP_LOGI(TAG, "Forcing radio to %lu MHz (ITS-G5 Ch%u)...",
+             (unsigned long)WIFI_ITS_CHANNEL_TO_MHZ(WIFI_ITS_CHANNEL_DEFAULT),
+             WIFI_ITS_CHANNEL_DEFAULT);
+    ESP_RETURN_ON_ERROR(wifi_controller_set_channel(WIFI_ITS_CHANNEL_DEFAULT),
+                        TAG, "default channel failed");
+    ESP_LOGI(TAG, "802.11p ready on %lu MHz",
+             (unsigned long)WIFI_ITS_CHANNEL_TO_MHZ(WIFI_ITS_CHANNEL_DEFAULT));
+    return ESP_OK;
+}
+
+esp_err_t wifi_controller_set_channel(uint32_t channel)
+{
+    if (channel < WIFI_ITS_CHANNEL_MIN || channel > WIFI_ITS_CHANNEL_MAX ||
+        (channel % 2) != 0)
+    {
+        ESP_LOGW(TAG, "Unsupported ITS-G5 channel %lu (allowed even channels %d-%d)",
+                 (unsigned long)channel, WIFI_ITS_CHANNEL_MIN, WIFI_ITS_CHANNEL_MAX);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint32_t freq_mhz = WIFI_ITS_CHANNEL_TO_MHZ(channel);
+
+    if (s_radio_mutex != NULL)
+    {
+        xSemaphoreTake(s_radio_mutex, portMAX_DELAY);
+    }
+    phy_change_channel((int)freq_mhz, PHY_CH_UNKNOWN_1, PHY_CH_UNKNOWN_2, PHY_CH_HT_MODE_20);
+    board_status_set_channel(channel);
+    if (s_radio_mutex != NULL)
+    {
+        xSemaphoreGive(s_radio_mutex);
+    }
+
+    ESP_LOGI(TAG, "Radio set to %lu MHz (ITS-G5 Ch%lu)",
+             (unsigned long)freq_mhz, (unsigned long)channel);
     return ESP_OK;
 }
 
@@ -177,11 +217,19 @@ static void send_task(void *pvParameters)
         buf[22] = seq_ctrl & 0xFF;
         buf[23] = (seq_ctrl >> 8) & 0xFF;
 
+        if (s_radio_mutex != NULL)
+        {
+            xSemaphoreTake(s_radio_mutex, portMAX_DELAY);
+        }
         int result = esp_wifi_80211_tx_custom( /* undocumented */
             0, buf, item.len, true, &tx_config,
             WIFI_BAND_5G,
             WIFI_BW20
         );
+        if (s_radio_mutex != NULL)
+        {
+            xSemaphoreGive(s_radio_mutex);
+        }
 
         if (result == ESP_OK)
         {
@@ -201,8 +249,16 @@ static void its_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
 {
     (void)type;
     const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
-    const uint16_t frame_len = pkt->rx_ctrl.sig_len;
+    /* rx_ctrl.sig_len includes the 4-byte FCS, which the serial protocol omits. */
+    const uint16_t raw_len = pkt->rx_ctrl.sig_len;
+    const uint16_t fcs_len = 4;
 
+    if (raw_len <= fcs_len)
+    {
+        return;
+    }
+
+    const uint16_t frame_len = raw_len - fcs_len;
     if (frame_len < 24) /* too small for valid 802.11 header */
     {
         return;

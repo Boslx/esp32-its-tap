@@ -2,6 +2,7 @@
 
 #include "serial_protocol.h"
 #include "board_status.h"
+#include "wifi_controller.h"
 
 #include "driver/usb_serial_jtag.h"
 
@@ -84,6 +85,18 @@ static bool handle_to_board_message(const its_ToBoard *msg)
         reply.which_msg = its_FromBoard_heartbeat_tag;
         board_get_heartbeat_data(&reply.msg.heartbeat);
         serial_send_from_board(&reply);
+        return true;
+    }
+
+    case its_ToBoard_set_channel_tag:
+    {
+        esp_err_t err = wifi_controller_set_channel(msg->msg.set_channel);
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(SERIAL_TAG, "Invalid channel %lu", (unsigned long)msg->msg.set_channel);
+            return false;
+        }
+        CITS_LOGI(SERIAL_TAG, "Channel set to %lu", (unsigned long)msg->msg.set_channel);
         return true;
     }
 

@@ -35,6 +35,7 @@ class SerialProtocol:
         on_heartbeat: Callable[[pb.Heartbeat], None] | None = None,
         on_received_frame: Callable[[pb.ReceivedFrame], None] | None = None,
         on_log: Callable[[str], None] | None = None,
+        on_raw_frame: Callable[[bytes], None] | None = None,
     ):
         self.port = port
         self.baud = baud
@@ -47,6 +48,7 @@ class SerialProtocol:
         self.on_heartbeat = on_heartbeat
         self.on_received_frame = on_received_frame
         self.on_log = on_log
+        self.on_raw_frame = on_raw_frame
 
     # -- public API ------------------------------------------------------
 
@@ -76,6 +78,12 @@ class SerialProtocol:
         """Request an immediate Heartbeat from the board (no waiting for period)."""
         msg = pb.ToBoard()
         msg.request_hb = True
+        self._send_protobuf(msg)
+
+    def set_channel(self, channel: int) -> None:
+        """Switch the board radio to the given 802.11 channel (ITS-G5: 172-184)."""
+        msg = pb.ToBoard()
+        msg.set_channel = channel
         self._send_protobuf(msg)
 
     # -- internal --------------------------------------------------------
@@ -140,8 +148,11 @@ class SerialProtocol:
                 return  # wait for more data
 
             pb_data = self._buf[6:frame_end]
+            raw_frame = bytes(self._buf[:frame_end])
             self._buf = self._buf[frame_end:]
 
+            if self.on_raw_frame:
+                self.on_raw_frame(raw_frame)
             self._dispatch(pb_data)
 
     def _dispatch(self, pb_data: bytes) -> None:

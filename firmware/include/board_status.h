@@ -5,7 +5,7 @@
 #include "interface.pb.h"
 
 /* Firmware version string included in heartbeat messages */
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.1.0"
 
 /* Set to ESP_LOGI to re-enable heartbeat/TX/RX frame logs */
 #ifndef CITS_LOGI
@@ -13,6 +13,7 @@
 #endif
 
 void board_status_init(const uint8_t own_mac[6]);
+void board_status_set_channel(uint32_t channel);
 void board_status_count_tx(void);
 void board_status_count_rx(void);
 void board_status_count_rx_dropped(void);

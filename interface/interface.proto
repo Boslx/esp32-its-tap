@@ -15,6 +15,7 @@ message Heartbeat {
   uint32 rx_dropped = 7;     // Frames dropped on receive
   bytes src_mac = 8;         // MAC address (6 bytes)
   string version = 9;        // Firmware version string (e.g. "1.0.0")
+  uint32 channel = 10;       // Active 802.11 channel (ITS-G5: 172-184)
 }
 
 // ----------------------------------------------
@@ -41,6 +42,7 @@ message ToBoard {
   oneof msg {
     Frame frame = 1;      // 802.11 frame to transmit
     bool request_hb = 2;  // Request an immediate Heartbeat response
+    uint32 set_channel = 3; // Switch radio to 802.11 channel (ITS-G5: 172-184)
   }
 }
 

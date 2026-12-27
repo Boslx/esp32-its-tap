@@ -103,6 +103,25 @@ sudo ./target/release/its-g5-tap --serial /dev/ttyACM0
 This creates a TAP interface named `its-g5-tap`. All received 802.11p frames are converted to Ethernet and
 written to the TAP; Ethernet frames written to the TAP are converted to 802.11p and transmitted.
 
+#### Channel selection
+
+`--channel` selects the even ITS-G5 channel (172-184). The default is **180** (5900 MHz).
+
+```bash
+# Default channel 180
+sudo ./target/release/its-g5-tap --serial /dev/ttyACM0
+
+# Or select another channel
+sudo ./target/release/its-g5-tap --serial /dev/ttyACM0 --channel 182
+```
+
+| Channel | Centre | Typical use |
+|---------|--------|-------------|
+| **180** | 5900 MHz | Control channel (CAM/DENM), default |
+| 176, 178 | 5880 / 5890 MHz | Safety service channels |
+| 172, 174 | 5860 / 5870 MHz | Traffic efficiency |
+| 182, 184 | 5910 / 5920 MHz | ITS extensions / upper 5.9 GHz band |
+
 ### Capture with Wireshark
 
 ```bash
@@ -130,6 +149,9 @@ uv run python -m client --port /dev/ttyACM0 --pcap captures.pcapng
 
 # Replay ITS payloads from a pcapng file
 uv run python -m client --port /dev/ttyACM0 --send-pcap toTransmit.pcapng
+
+# Select an ITS-G5 channel
+uv run python -m client --port /dev/ttyACM0 --channel 180
 ```
 
 ## Interoperability

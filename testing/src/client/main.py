@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import threading
 import time
@@ -129,7 +130,7 @@ def _make_heartbeat_callback() -> object:
         with lock:
             last_hb = hb
         print(
-            f"HB [#{hb.hb_seq}] v{ver}  uptime={uptime_str}  "
+            f"HB [#{hb.hb_seq}] v{ver} ch={hb.channel}  uptime={uptime_str}  "
             f"heap={hb.free_heap / 1024:.0f}K  "
             f"min_heap={hb.min_free_heap / 1024:.0f}K  "
             f"TX={hb.tx_count}  RX={hb.rx_count}  dropped={hb.rx_dropped}  "
@@ -227,11 +228,28 @@ def main() -> None:
         help="Serial read timeout in seconds (default: 10)",
     )
     parser.add_argument(
+        "--channel",
+        type=int,
+        default=None,
+        help="Switch board to an ITS-G5 channel (even, 172-184)",
+    )
+    parser.add_argument(
+        "--record-serial",
+        type=str,
+        default=None,
+        help="Write each raw serial message as a JSON line to FILE",
+    )
+    parser.add_argument(
         "--request-hb",
         action="store_true",
         help="Request a single heartbeat from the board and exit",
     )
     args = parser.parse_args()
+
+    if args.channel is not None and not (
+        172 <= args.channel <= 184 and args.channel % 2 == 0
+    ):
+        parser.error(f"--channel {args.channel} invalid: expected even channel 172-184")
 
     # Load frames from send-pcap if provided
     send_frames: list[bytes] = []
@@ -255,6 +273,23 @@ def main() -> None:
 
     pcap_writer = ItsPcapNgWriter(pcap_path)
 
+    # Optional per-message raw serial recording
+    record_file = None
+    if args.record_serial:
+        record_path = Path(args.record_serial)
+        record_file = open(record_path, "w", encoding="utf-8")  # noqa: SIM115
+        print(f"Recording raw serial messages to {record_path}")
+
+    def _on_raw_frame(raw_frame: bytes) -> None:
+        if record_file is not None:
+            record = {
+                "time_us": int(time.time() * 1_000_000),
+                "len": len(raw_frame),
+                "hex": raw_frame.hex(),
+            }
+            record_file.write(json.dumps(record) + "\n")
+            record_file.flush()
+
     # Connect
     print(f"Connecting to {args.port} at {args.baud} baud...")
     proto = SerialProtocol(
@@ -264,11 +299,19 @@ def main() -> None:
         on_heartbeat=_make_heartbeat_callback(),
         on_received_frame=_make_frame_callback(pcap_writer),
         on_log=_on_log,
+        on_raw_frame=_on_raw_frame,
     )
 
     try:
         proto.start()
         print("Connected.")
+
+        if args.channel is not None:
+            print(
+                f"Setting channel to {args.channel} ({5000 + 5 * args.channel} MHz)..."
+            )
+            proto.set_channel(args.channel)
+            time.sleep(0.5)
 
         if args.request_hb:
             # One-shot heartbeat request
@@ -298,6 +341,8 @@ def main() -> None:
     finally:
         proto.stop()
         pcap_writer.close()
+        if record_file is not None:
+            record_file.close()
 
 
 if __name__ == "__main__":

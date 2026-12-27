@@ -459,7 +459,6 @@ dependencies = [
 name = "its-g5-tap"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "clap",
  "env_logger",
  "etherparse",

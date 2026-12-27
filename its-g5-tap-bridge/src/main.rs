@@ -1,5 +1,4 @@
 use std::{
-    io,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,14 +9,8 @@ use tappers::{tokio::AsyncTap, Interface};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_serial::SerialPortBuilderExt;
 
-use etherparse::{EtherType, Ethernet2Header};
-use libwifi::{
-    frame::{
-        components::{DataHeader, FrameControl, MacAddress, SequenceControl},
-        Frame, QosData,
-    },
-    parse_frame, Addresses, FrameProtocolVersion, FrameSubType, FrameType,
-};
+use etherparse::Ethernet2Header;
+use libwifi::{frame::Frame, parse_frame, Addresses};
 
 mod error;
 mod serial_proto;
@@ -28,10 +21,32 @@ pub mod its_proto {
 
 /// Expected firmware version string reported by the board.
 /// The bridge logs a warning if the board reports a different version.
-const EXPECTED_FW_VERSION: &str = "1.1";
+const EXPECTED_FW_VERSION: &str = "1.1.0";
 
-use error::{Error, Result};
-use its_proto::{to_board::Msg, Frame as ProtoFrame, ToBoard};
+const CHANNEL_MIN: u32 = 172;
+const CHANNEL_MAX: u32 = 184;
+const CHANNEL_DEFAULT: u32 = 180;
+
+fn channel_freq_mhz(channel: u32) -> u32 {
+    5000 + 5 * channel
+}
+
+fn parse_channel(value: &str) -> std::result::Result<u32, String> {
+    let channel: u32 = value
+        .parse()
+        .map_err(|_| format!("invalid channel '{value}': expected a number"))?;
+    if !(CHANNEL_MIN..=CHANNEL_MAX).contains(&channel) || !channel.is_multiple_of(2) {
+        return Err(format!(
+            "channel {channel} invalid: expected an even ITS-G5 channel {CHANNEL_MIN}-{CHANNEL_MAX}"
+        ));
+    }
+    Ok(channel)
+}
+
+use error::{Error, Result, Skip, SkipResult};
+use its_proto::{
+    from_board::Msg as FromMsg, to_board::Msg, Frame as ProtoFrame, FromBoard, ToBoard,
+};
 use serial_proto::{encode_to_board, FrameDecoder};
 
 // -- CLI --------------------------------------------------------------------
@@ -53,148 +68,70 @@ struct Cli {
     /// Serial baud rate
     #[arg(long, default_value = "115200")]
     baud: u32,
+
+    /// ITS-G5 channel (even, 172-184)
+    #[arg(long, default_value_t = CHANNEL_DEFAULT, value_parser = parse_channel)]
+    channel: u32,
+
+    /// Print info logs (heartbeats and every bridged frame)
+    #[arg(long)]
+    verbose: bool,
 }
 
 // -- 802.11 <-> Ethernet conversion -------------------------------------------
 
-/// Overhead of LLC (3) + SNAP OUI (3) before the EtherType.
+/// LLC + SNAP OUI prefix before the EtherType in an 802.11 data field.
+const LLC_SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
+
+/// LLC + SNAP OUI + EtherType.
 const LLC_SNAP_HEADER: usize = 8;
 
-/// 802.11-specific header fields that are not present in an Ethernet frame.
-/// These must be preserved for a lossless round-trip conversion.
-struct WifiMeta {
-    frame_ctrl: [u8; 2],
-    duration: [u8; 2],
-    addr3: [u8; 6], // BSSID
-    seq_ctrl: [u8; 2],
-    qos_ctrl: [u8; 2],
-}
+/// Largest 802.11 frame the firmware accepts (`MAX_PAYLOAD_SIZE`).
+const MAX_WIFI_FRAME: usize = 2304;
 
-/// Default 802.11 metadata extracted from `WIFI_FRAME`.
-/// Use with `ethernet_to_wifi` for sending frames with the same
-/// 802.11 header parameters (BSSID, QoS, etc.) as the captured frame.
-const DEFAULT_WIFI_META: WifiMeta = WifiMeta {
-    frame_ctrl: [0x88, 0x00],
-    duration: [0x00, 0x00],
-    addr3: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-    seq_ctrl: [0xf0, 0x18],
-    qos_ctrl: [0x25, 0x00],
-};
-
-/// Convert an IEEE 802.11 QoS Data frame to an Ethernet II frame.
-///
-/// Returns the Ethernet frame bytes and the 802.11 metadata needed
-/// to reconstruct the original 802.11 frame.
-fn wifi_to_ethernet(wifi: &[u8]) -> (Vec<u8>, WifiMeta) {
-    // Parse via libwifi
-    let frame = parse_frame(wifi, false).expect("valid 802.11 frame");
-    let qos = match &frame {
-        Frame::QosData(q) => q,
-        _ => panic!("expected QosData frame"),
+/// Convert an 802.11 QoS Data frame to an Ethernet II frame, or say why it is skipped.
+fn wifi_to_ethernet(wifi: &[u8]) -> SkipResult<Vec<u8>> {
+    let frame = parse_frame(wifi, false)?;
+    let Frame::QosData(qos) = &frame else {
+        return Err(Skip::NotQosData);
     };
-
-    // MAC addresses
-    let src_mac = qos.src().expect("source address").0;
-    let dst_mac = qos.dest().0;
-
-    // EtherType from SNAP (bytes 6..8 of the data field)
-    let ether_type = u16::from_be_bytes([qos.data[6], qos.data[7]]);
-    // GeoNetworking payload is after LLC+SNAP
-    let geonet_payload = &qos.data[LLC_SNAP_HEADER..];
-
-    // Build Ethernet II header via etherparse
-    let eth = Ethernet2Header {
-        destination: dst_mac,
-        source: src_mac,
-        ether_type: EtherType(ether_type),
-    };
-
-    let mut frame_buf = Vec::with_capacity(14 + geonet_payload.len());
-    frame_buf.extend_from_slice(&eth.to_bytes());
-    frame_buf.extend_from_slice(geonet_payload);
-
-    // Preserve 802.11-specific header fields using libwifi types
-    let meta = WifiMeta {
-        frame_ctrl: qos.header.frame_control.encode(),
-        duration: qos.header.duration,
-        addr3: qos.header.address_3.0,
-        seq_ctrl: qos.header.sequence_control.encode(),
-        qos_ctrl: qos.header.qos.expect("QoS Data frame has QoS control"),
-    };
-
-    (frame_buf, meta)
-}
-
-/// Convert an Ethernet II frame back to an IEEE 802.11 QoS Data frame,
-/// using the provided 802.11 metadata to restore header fields that have
-/// no Ethernet equivalent.
-fn ethernet_to_wifi(eth: &[u8], meta: &WifiMeta) -> Vec<u8> {
-    // Parse the Ethernet frame via etherparse
-    let eth_hdr = Ethernet2Header::from_slice(eth)
-        .expect("valid Ethernet II frame")
-        .0;
-
-    // Reconstruct the FrameControl from preserved raw bytes
-    let frame_ctrl_raw = meta.frame_ctrl;
-    let frame_ctrl = FrameControl {
-        protocol_version: FrameProtocolVersion::PV0,
-        frame_type: FrameType::Data,
-        frame_subtype: FrameSubType::QosData,
-        flags: frame_ctrl_raw[1],
-    };
-
-    // Construct the DataHeader using libwifi types
-    let header = DataHeader {
-        frame_control: frame_ctrl,
-        duration: meta.duration,
-        address_1: MacAddress(eth_hdr.destination),
-        address_2: MacAddress(eth_hdr.source),
-        address_3: MacAddress(meta.addr3),
-        sequence_control: SequenceControl {
-            fragment_number: meta.seq_ctrl[0] & 0x0F,
-            sequence_number: u16::from_le_bytes(meta.seq_ctrl) >> 4,
-        },
-        address_4: None,
-        qos: Some(meta.qos_ctrl),
-    };
-
-    // Build the LLC + SNAP + payload data field
-    let mut data =
-        Vec::with_capacity(LLC_SNAP_HEADER + eth.len().saturating_sub(Ethernet2Header::LEN));
-    data.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00]); // LLC + SNAP OUI
-    data.extend_from_slice(&eth_hdr.ether_type.0.to_be_bytes()); // EtherType
-    data.extend_from_slice(&eth[Ethernet2Header::LEN..]); // payload
-
-    // Construct the full QosData frame
-    let qos = QosData {
-        header,
-        eapol_key: None,
-        data,
-    };
-
-    // Encode: 802.11 header via DataHeader::encode() + LLC+SNAP+payload already in qos.data
-    let mut out = qos.header.encode();
-    out.extend_from_slice(&qos.data);
-    out
-}
-
-/// Read the MAC address of a network interface from sysfs.
-fn read_mac(ifname: &str) -> io::Result<[u8; 6]> {
-    let path = format!("/sys/class/net/{ifname}/address");
-    let s = std::fs::read_to_string(&path)?;
-    let s = s.trim();
-    let mut mac = [0u8; 6];
-    for (i, byte_str) in s.split(':').enumerate() {
-        mac[i] = u8::from_str_radix(byte_str, 16)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let src_mac = qos.src().ok_or(Skip::NoSourceAddress)?.0;
+    if qos.data.len() < LLC_SNAP_HEADER || !qos.data.starts_with(&LLC_SNAP) {
+        return Err(Skip::NoSnapHeader);
     }
-    Ok(mac)
+
+    let mut eth = Vec::with_capacity(14 + qos.data.len() - LLC_SNAP_HEADER);
+    eth.extend_from_slice(&qos.dest().0); // destination
+    eth.extend_from_slice(&src_mac); // source
+    eth.extend_from_slice(&qos.data[6..8]); // EtherType
+    eth.extend_from_slice(&qos.data[LLC_SNAP_HEADER..]); // GeoNetworking payload
+    Ok(eth)
+}
+
+/// Wrap an Ethernet II frame in the fixed 802.11 QoS Data header the board expects.
+fn ethernet_to_wifi(eth: &[u8]) -> SkipResult<Vec<u8>> {
+    let (hdr, payload) = Ethernet2Header::from_slice(eth)?;
+
+    let mut out = Vec::with_capacity(26 + LLC_SNAP_HEADER + payload.len());
+    out.extend_from_slice(&[0x88, 0x00, 0x00, 0x00]); // QoS data, no flags, duration 0
+    out.extend_from_slice(&hdr.destination);
+    out.extend_from_slice(&hdr.source);
+    out.extend_from_slice(&[0xff; 6]); // BSSID
+    out.extend_from_slice(&[0xf0, 0x18]); // sequence control, the firmware overwrites it
+    out.extend_from_slice(&[0x25, 0x00]); // QoS control
+    out.extend_from_slice(&LLC_SNAP);
+    out.extend_from_slice(&hdr.ether_type.0.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 // -- Helpers ----------------------------------------------------------------
 
 /// Pretty-print a MAC address from 6 bytes.
 fn fmt_mac(mac: &[u8]) -> String {
+    if mac.len() < 6 {
+        return "?".into();
+    }
     format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
@@ -217,62 +154,76 @@ async fn serial_to_tap(
     let mut mismatch_warned = false;
 
     loop {
-        let n = port.read(&mut buf).await?;
+        let n = port
+            .read(&mut buf)
+            .await
+            .map_err(|e| Error::io("reading serial port", e))?;
         if n == 0 {
             continue;
         }
 
-        let msgs = decoder.push(&buf[..n])?;
-        for msg in msgs {
-            match msg.msg {
-                Some(its_proto::from_board::Msg::Heartbeat(hb)) => {
-                    *last_hb.lock().unwrap() = Some(Instant::now());
-
-                    let version = hb.version.clone();
-
-                    if !mismatch_warned && version != EXPECTED_FW_VERSION {
-                        mismatch_warned = true;
-                        warn!(
-                            "Firmware version mismatch: board reports '{}', bridge expects '{}'",
-                            version, EXPECTED_FW_VERSION,
-                        );
-                    }
-
-                    info!(
-                        "HB [#{}] v{}  uptime={}s  heap={}K  min_heap={}K  \
-                         TX={}  RX={}  dropped={}  MAC={}",
-                        hb.hb_seq,
-                        version,
-                        hb.uptime_s,
-                        hb.free_heap / 1024,
-                        hb.min_free_heap / 1024,
-                        hb.tx_count,
-                        hb.rx_count,
-                        hb.rx_dropped,
-                        fmt_mac(&hb.src_mac),
-                    );
-                }
-                Some(its_proto::from_board::Msg::ReceivedFrame(rf)) => {
-                    let wifi_data = &rf.frame.unwrap_or_default().frame_data;
-                    if wifi_data.is_empty() {
-                        warn!("RX: empty frame from serial, skipping");
-                        continue;
-                    }
-                    let (eth_frame, _meta) = wifi_to_ethernet(wifi_data);
-                    info!(
-                        "serial->TAP: {}B 802.11 -> {}B Eth  rssi={}dBm  src={}",
-                        wifi_data.len(),
-                        eth_frame.len(),
-                        rf.rssi,
-                        fmt_mac(&rf.src_mac),
-                    );
-                    tap.send(&eth_frame).await?;
-                }
-                None => {
-                    // Unknown oneof variant -- silently skip
-                }
+        // The only place where a skipped message is logged.
+        for msg in decoder.push(&buf[..n])? {
+            if let Err(e) = handle_message(msg, &tap, &last_hb, &mut mismatch_warned).await {
+                warn!("{e}");
             }
         }
+    }
+}
+
+/// Handle one message from the board. An error here skips the message only.
+async fn handle_message(
+    msg: FromBoard,
+    tap: &AsyncTap,
+    last_hb: &Mutex<Option<Instant>>,
+    mismatch_warned: &mut bool,
+) -> Result<()> {
+    match msg.msg {
+        Some(FromMsg::Heartbeat(hb)) => {
+            *last_hb.lock().unwrap() = Some(Instant::now());
+
+            if !*mismatch_warned && hb.version != EXPECTED_FW_VERSION {
+                *mismatch_warned = true;
+                warn!(
+                    "Firmware version mismatch: board reports '{}', bridge expects '{}'",
+                    hb.version, EXPECTED_FW_VERSION,
+                );
+            }
+
+            info!(
+                "HB [#{}] v{} ch={}  uptime={}s  heap={}K  min_heap={}K  \
+                 TX={}  RX={}  dropped={}  MAC={}",
+                hb.hb_seq,
+                hb.version,
+                hb.channel,
+                hb.uptime_s,
+                hb.free_heap / 1024,
+                hb.min_free_heap / 1024,
+                hb.tx_count,
+                hb.rx_count,
+                hb.rx_dropped,
+                fmt_mac(&hb.src_mac),
+            );
+            Ok(())
+        }
+        Some(FromMsg::ReceivedFrame(rf)) => {
+            let frame = rf.frame.ok_or(Error::DroppedMessage(Skip::NoFrameData))?;
+            let eth_frame = wifi_to_ethernet(&frame.frame_data).map_err(Error::DroppedWifiFrame)?;
+
+            info!(
+                "serial->TAP: {}B 802.11 -> {}B Eth  rssi={}dBm  src={}",
+                frame.frame_data.len(),
+                eth_frame.len(),
+                rf.rssi,
+                fmt_mac(&rf.src_mac),
+            );
+
+            tap.send(&eth_frame)
+                .await
+                .map_err(|e| Error::io("injecting frame into TAP", e))?;
+            Ok(())
+        }
+        None => Err(Error::DroppedMessage(Skip::EmptyMessage)),
     }
 }
 
@@ -284,71 +235,90 @@ async fn tap_to_serial(mut port: impl AsyncWriteExt + Unpin, tap: Arc<AsyncTap>)
     let mut buf = [0u8; 65536];
 
     loop {
-        let n = tap.recv(&mut buf).await?;
-        let eth_frame = &buf[..n];
+        let n = tap
+            .recv(&mut buf)
+            .await
+            .map_err(|e| Error::io("reading from TAP", e))?;
 
-        let wifi_frame = ethernet_to_wifi(eth_frame, &DEFAULT_WIFI_META);
-
-        let to_board = ToBoard {
-            msg: Some(Msg::Frame(ProtoFrame {
-                frame_data: wifi_frame,
-            })),
-        };
-
-        let wire = encode_to_board(&to_board)?;
-        port.write_all(&wire).await?;
-
-        info!("TAP->serial: {}B Eth -> {}B 802.11", n, wire.len(),);
+        // The only place where a skipped frame is logged.
+        match send_frame(&mut port, &buf[..n]).await {
+            Ok(wire_len) => info!("TAP->serial: {n}B Eth -> {wire_len}B 802.11"),
+            Err(e) => warn!("{e}"),
+        }
     }
+}
+
+/// Convert one Ethernet frame from the TAP and write it to the serial port.
+async fn send_frame(port: &mut (impl AsyncWriteExt + Unpin), eth: &[u8]) -> Result<usize> {
+    let wifi_frame = ethernet_to_wifi(eth).map_err(Error::DroppedEthernetFrame)?;
+    if wifi_frame.len() > MAX_WIFI_FRAME {
+        return Err(Error::DroppedWifiFrame(Skip::TooLarge {
+            len: wifi_frame.len(),
+            max: MAX_WIFI_FRAME,
+        }));
+    }
+
+    let wire = encode_to_board(&ToBoard {
+        msg: Some(Msg::Frame(ProtoFrame {
+            frame_data: wifi_frame,
+        })),
+    });
+    port.write_all(&wire)
+        .await
+        .map_err(|e| Error::io("writing serial port", e))?;
+    Ok(wire.len())
 }
 
 // -- Main -------------------------------------------------------------------
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let cli = Cli::parse();
+
+    let filter = if cli.verbose { "info" } else { "warn" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter)).init();
 
     if let Err(e) = run(cli).await {
         eprintln!("Error: {e}");
-        log::error!("{e}");
         std::process::exit(1);
     }
 }
 
 async fn run(cli: Cli) -> Result<()> {
     // -- Open TAP device --
-    let if_name = Interface::new(&cli.tap).map_err(|e| Error::Io {
-        context: "Failed to create TAP interface",
-        source: e,
-    })?;
-    let mut tap = AsyncTap::new_named(if_name).map_err(|e| Error::Io {
-        context: "Failed to open TAP device",
-        source: e,
-    })?;
-    tap.set_up().map_err(|e| Error::Io {
-        context: "Failed to bring TAP interface up",
-        source: e,
-    })?;
+    let if_name = Interface::new(&cli.tap).map_err(|e| Error::io("creating TAP interface", e))?;
+    let mut tap = AsyncTap::new_named(if_name).map_err(|e| Error::io("opening TAP device", e))?;
+    tap.set_up()
+        .map_err(|e| Error::io("bringing TAP interface up", e))?;
     let tap = Arc::new(tap);
 
-    let name = tap.name().map_err(|e| Error::Io {
-        context: "Failed to get TAP device name",
-        source: e,
-    })?;
-    let name_str = name.name().to_string_lossy().into_owned();
-    let own_mac = read_mac(&name_str).map_err(|e| Error::Io {
-        context: "Failed to read TAP MAC address from sysfs",
-        source: e,
-    })?;
-    info!("TAP device '{name_str}' is up. MAC: {}", fmt_mac(&own_mac));
-    info!("Using DEFAULT_WIFI_META for Ethernet->802.11 conversion.");
+    info!("TAP device '{}' is up", cli.tap);
     info!("Expecting firmware version {}", EXPECTED_FW_VERSION);
 
-    // -- Open serial port once, split into read/write halves --
+    // -- Shared heartbeat state for the watchdog --
+    let last_hb = Arc::new(Mutex::new(None::<Instant>));
+    let last_hb_watchdog = last_hb.clone();
+
+    // -- Warn once per outage when no heartbeat arrives for > 3 intervals --
+    tokio::spawn(async move {
+        let mut warned = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let stale = last_hb_watchdog
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(35));
+            if stale && !warned {
+                warn!("No heartbeat for 35s — the ESP32 may be dead or disconnected!");
+            }
+            warned = stale;
+        }
+    });
+
+    // -- Open the serial port and bridge both directions until either fails --
     let serial_port = tokio_serial::new(&cli.serial, cli.baud)
         .open_native_async()
-        .map_err(|source| Error::Serial {
+        .map_err(|source| Error::SerialPort {
             port: cli.serial.clone(),
             baud: cli.baud,
             source,
@@ -356,51 +326,33 @@ async fn run(cli: Cli) -> Result<()> {
     let (serial_rx, mut serial_tx) = tokio::io::split(serial_port);
     info!("Serial: {} @ {} baud -- opened", cli.serial, cli.baud);
 
-    // -- Request heartbeat on startup to verify correct firmware --
-    info!("Requesting heartbeat from board...");
+    info!(
+        "Channel: {} ({} MHz)",
+        cli.channel,
+        channel_freq_mhz(cli.channel)
+    );
+
+    let set_channel = ToBoard {
+        msg: Some(Msg::SetChannel(cli.channel)),
+    };
+    serial_tx
+        .write_all(&encode_to_board(&set_channel))
+        .await
+        .map_err(|e| Error::io("writing serial port", e))?;
+
+    // Request a heartbeat so a wrong firmware version is reported at once.
     let hb_request = ToBoard {
         msg: Some(Msg::RequestHb(true)),
     };
-    let hb_wire = encode_to_board(&hb_request)?;
-    serial_tx.write_all(&hb_wire).await?;
-    info!("Heartbeat request sent, awaiting response...");
-
-    // -- Shared heartbeat state for watchdog --
-    let last_hb = Arc::new(Mutex::new(None::<Instant>));
-    let last_hb_watchdog = last_hb.clone();
-
-    // -- Heartbeat watchdog: warn if no heartbeat for > 3 intervals --
-    let hb_timeout = Duration::from_secs(35); // 3× interval + some slack
-    tokio::spawn(async move {
-        let mut check = tokio::time::interval(Duration::from_secs(5));
-        loop {
-            check.tick().await;
-            let elapsed = last_hb_watchdog
-                .lock()
-                .unwrap()
-                .map(|t| t.elapsed())
-                .unwrap_or(Duration::from_secs(u64::MAX));
-            if elapsed > hb_timeout {
-                warn!(
-                    "No heartbeat for {:.0}s — the ESP32 may be dead or disconnected!",
-                    elapsed.as_secs(),
-                );
-            }
-        }
-    });
-
-    // -- Launch bridge tasks --
-    let tap_rx = tap.clone();
-
-    let s2t = tokio::spawn(serial_to_tap(serial_rx, tap_rx, last_hb));
-    let t2s = tokio::spawn(tap_to_serial(serial_tx, tap.clone()));
+    serial_tx
+        .write_all(&encode_to_board(&hb_request))
+        .await
+        .map_err(|e| Error::io("writing serial port", e))?;
 
     tokio::select! {
-        res = s2t => { res.unwrap()?; }
-        res = t2s => { res.unwrap()?; }
+        res = serial_to_tap(serial_rx, tap.clone(), last_hb.clone()) => res,
+        res = tap_to_serial(serial_tx, tap) => res,
     }
-
-    Ok(())
 }
 
 // -- Tests ------------------------------------------------------------------
@@ -444,12 +396,38 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let (eth, meta) = wifi_to_ethernet(&WIFI_FRAME);
-        let wifi_back = ethernet_to_wifi(&eth, &meta);
+        let eth = wifi_to_ethernet(&WIFI_FRAME).expect("sample frame converts");
+        let wifi_back = ethernet_to_wifi(&eth).expect("ethernet frame converts");
         assert_eq!(
             wifi_back.as_slice(),
             &WIFI_FRAME[..],
             "round-trip 802.11 -> Ethernet -> 802.11 must be lossless",
         );
+    }
+
+    #[test]
+    fn drops_frame_without_llc_snap() {
+        // QoS data header (26 bytes) followed by a body that is not LLC/SNAP.
+        let mut frame = vec![0x88, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[0xff; 6]); // address 1
+        frame.extend_from_slice(&[0x02; 6]); // address 2
+        frame.extend_from_slice(&[0xff; 6]); // address 3
+        frame.extend_from_slice(&[0x00, 0x00]); // sequence control
+        frame.extend_from_slice(&[0x00, 0x00]); // QoS control
+        frame.extend_from_slice(&[0x01, 0x02, 0x03]); // body
+        assert!(matches!(wifi_to_ethernet(&frame), Err(Skip::NoSnapHeader)));
+    }
+
+    #[test]
+    fn validates_channel_range() {
+        assert_eq!(parse_channel("172"), Ok(172));
+        assert_eq!(parse_channel("180"), Ok(180));
+        assert_eq!(parse_channel("184"), Ok(184));
+        assert!(parse_channel("171").is_err());
+        assert!(parse_channel("173").is_err());
+        assert!(parse_channel("185").is_err());
+        assert!(parse_channel("abc").is_err());
+        assert_eq!(channel_freq_mhz(180), 5900);
+        assert_eq!(channel_freq_mhz(182), 5910);
     }
 }
